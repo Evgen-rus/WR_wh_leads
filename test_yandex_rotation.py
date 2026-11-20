@@ -1,0 +1,87 @@
+import smtplib
+import unittest
+from unittest.mock import patch
+
+from sqlalchemy import create_engine, select
+
+from app import database
+from app.services import mailer
+from app.workers import email_worker
+
+
+SENDERS = (('one@example.com', 'one'), ('two@example.com', 'two'), ('three@example.com', 'three'))
+
+
+class YandexRotationTests(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine('sqlite://')
+        self.addCleanup(engine.dispose)
+        self.enterContext(patch.object(database, 'engine', engine))
+        self.enterContext(patch.object(email_worker, 'logger'))
+        self.smtp = self.enterContext(patch.object(mailer.smtplib, 'SMTP_SSL')).return_value
+        self.enterContext(patch.object(mailer, 'TO_EMAIL', 'recipient@example.com'))
+        database.metadata.create_all(engine)
+
+    def add_leads(self, count):
+        with database.engine.begin() as connection:
+            connection.execute(database.provider_leads.insert(), [
+                {'id': n, 'request_format': 'json', 'payload': {}, 'headers': {}, 'email_status': 'processing'}
+                for n in range(1, count + 1)
+            ])
+
+    def state(self):
+        with database.engine.connect() as connection:
+            return connection.execute(select(database.yandex_email_rotation)).one()[1:]
+
+    def statuses(self):
+        with database.engine.connect() as connection:
+            return connection.execute(select(database.provider_leads.c.email_status)
+                                      .order_by(database.provider_leads.c.id)).scalars().all()
+
+    def test_871st_email_wraps_back_to_first_sender(self):
+        self.add_leads(871)
+        with patch.object(mailer.ssl, 'create_default_context'):
+            for n in range(1, 872):
+                email_worker._process_single_lead({'id': n}, SENDERS)
+
+        self.assertEqual([call.args for call in self.smtp.login.call_args_list],
+                         [SENDERS[0]] * 290 + [SENDERS[1]] * 290 + [SENDERS[2]] * 290 + [SENDERS[0]])
+        self.assertEqual(self.state(), (0, 1))
+        self.assertEqual(self.statuses(), ['sent'] * 871)
+
+    def test_explicit_sender_refusal_falls_back_but_lost_reply_is_not_retried(self):
+        self.add_leads(2)
+        self.smtp.send_message.side_effect = [smtplib.SMTPDataError(452, b'sender quota'), None,
+                                               smtplib.SMTPServerDisconnected('lost reply')]
+        email_worker._process_single_lead({'id': 1}, SENDERS)
+        email_worker._process_single_lead({'id': 2}, SENDERS)
+
+        self.assertEqual([call.args for call in self.smtp.login.call_args_list],
+                         [SENDERS[0], SENDERS[1], SENDERS[1]])
+        self.assertEqual(self.state(), (1, 1))
+        self.assertEqual(database.requeue_processing_email_leads(), 0)
+        self.assertEqual(self.statuses(), ['sent', 'uncertain'])
+
+    def test_all_senders_rejected_and_recipient_refused_use_normal_retries(self):
+        self.add_leads(2)
+        recipient_error = smtplib.SMTPRecipientsRefused({'recipient@example.com': (450, b'rate limit')})
+        self.smtp.send_message.side_effect = [smtplib.SMTPDataError(452, b'sender quota')] * 3 + [recipient_error]
+        email_worker._process_single_lead({'id': 1}, SENDERS)
+        email_worker._process_single_lead({'id': 2}, SENDERS)
+
+        self.assertEqual([call.args for call in self.smtp.login.call_args_list], [*SENDERS, SENDERS[0]])
+        self.assertEqual(self.statuses(), ['pending', 'pending'])
+
+    def test_unisender_ignores_yandex_settings(self):
+        self.add_leads(1)
+        with patch.multiple(mailer, MAIL_PROVIDER='unisender', UNIS_SMTP_USERNAME='unis-user',
+                            UNIS_SMTP_PASSWORD='unis-pass', UNIS_FROM_EMAIL='uni@example.com',
+                            UNIS_TO_EMAIL='recipient@example.com', YANDEX_BACKUP_1_EMAIL=SENDERS[1][0]), \
+                patch.object(mailer.smtplib, 'SMTP') as unisender:
+            email_worker._process_single_lead({'id': 1}, mailer.get_yandex_rotation_senders())
+
+        unisender.return_value.__enter__.return_value.login.assert_called_once_with('unis-user', 'unis-pass')
+        self.smtp.send_message.assert_not_called()
+        self.assertEqual(self.statuses(), ['sent'])
+        with database.engine.connect() as connection:
+            self.assertIsNone(connection.execute(select(database.yandex_email_rotation)).first())

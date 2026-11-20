@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -44,6 +45,14 @@ provider_leads = Table(
     Column("email_attempts", Integer, nullable=False, server_default="0"),
     Column("email_last_error", Text, nullable=True),
     Column("email_sent_at", DateTime(timezone=True), nullable=True),
+)
+
+yandex_email_rotation = Table(
+    "yandex_email_rotation",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("sender_index", Integer, nullable=False),
+    Column("sent_count", Integer, nullable=False),
 )
 
 
@@ -175,27 +184,65 @@ def claim_pending_email_leads(batch_size: int, max_attempts: int) -> list[dict[s
     return [dict(row) for row in rows]
 
 
-def mark_email_sent(lead_id: int) -> None:
+@contextmanager
+def lock_yandex_rotation():
+    with engine.begin() as connection:
+        connection.execute(
+            pg_insert(yandex_email_rotation).values(id=1, sender_index=0, sent_count=0)
+            .on_conflict_do_nothing(index_elements=[yandex_email_rotation.c.id])
+        )
+        state = connection.execute(
+            select(yandex_email_rotation).where(yandex_email_rotation.c.id == 1).with_for_update()
+        ).one()
+        yield connection, state.sender_index, state.sent_count
+
+
+def reserve_yandex_email(lead_id: int) -> bool:
+    # Make the in-flight status durable before SMTP so a crash cannot requeue it.
+    with engine.begin() as connection:
+        result = connection.execute(
+            update(provider_leads)
+            .where(provider_leads.c.id == lead_id, provider_leads.c.email_status == "processing")
+            .values(email_status="uncertain", email_last_error="Check SMTP delivery before retrying")
+        )
+        return result.rowcount == 1
+
+
+def complete_yandex_email(connection, lead_id: int, sender_index: int, sent_count: int) -> None:
+    result = connection.execute(_email_sent_update(lead_id, "uncertain"))
+    if result.rowcount != 1:
+        raise RuntimeError(f"Missing in-flight Yandex email state for lead_id={lead_id}")
+    connection.execute(
+        update(yandex_email_rotation).where(yandex_email_rotation.c.id == 1)
+        .values(sender_index=sender_index, sent_count=sent_count)
+    )
+
+
+def _email_sent_update(lead_id: int, previous_status: str):
     stmt = (
         update(provider_leads)
         .where(provider_leads.c.id == lead_id)
-        .where(provider_leads.c.email_status == "processing")
+        .where(provider_leads.c.email_status == previous_status)
         .values(
             email_status="sent",
             email_sent_at=func.now(),
             email_last_error=None,
         )
     )
+    return stmt
+
+
+def mark_email_sent(lead_id: int) -> None:
     with engine.begin() as connection:
-        connection.execute(stmt)
+        connection.execute(_email_sent_update(lead_id, "processing"))
 
 
-def mark_email_failed(lead_id: int, error_message: str, final: bool) -> None:
+def mark_email_failed(lead_id: int, error_message: str, final: bool, *, previous_status: str = "processing") -> None:
     next_status = "failed" if final else "pending"
     stmt = (
         update(provider_leads)
         .where(provider_leads.c.id == lead_id)
-        .where(provider_leads.c.email_status == "processing")
+        .where(provider_leads.c.email_status == previous_status)
         .values(
             email_status=next_status,
             email_attempts=provider_leads.c.email_attempts + 1,

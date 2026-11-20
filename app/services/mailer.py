@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import smtplib
+import ssl
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
@@ -22,12 +24,46 @@ from app.config import (
     UNIS_SMTP_USERNAME,
     UNIS_TO_EMAIL,
     YANDEX_APP_PASSWORD,
+    YANDEX_BACKUP_1_APP_PASSWORD,
+    YANDEX_BACKUP_1_EMAIL,
+    YANDEX_BACKUP_2_APP_PASSWORD,
+    YANDEX_BACKUP_2_EMAIL,
     YANDEX_EMAIL,
 )
 
 
-def send_lead_email(lead: dict[str, Any]) -> None:
-    from_email, smtp_login, smtp_password, to_email = _get_mail_provider_settings()
+class YandexSenderRejected(smtplib.SMTPException):
+    pass
+
+
+class YandexDeliveryUncertain(smtplib.SMTPException):
+    pass
+
+
+def get_yandex_rotation_senders() -> tuple[tuple[str, str], ...]:
+    if MAIL_PROVIDER != "yandex":
+        return ()
+    backups = (
+        (YANDEX_BACKUP_1_EMAIL, YANDEX_BACKUP_1_APP_PASSWORD),
+        (YANDEX_BACKUP_2_EMAIL, YANDEX_BACKUP_2_APP_PASSWORD),
+    )
+    if not any(email or password for email, password in backups):
+        return ()
+    senders = ((YANDEX_EMAIL, YANDEX_APP_PASSWORD), *backups)
+    if not all(email and password for email, password in senders):
+        raise RuntimeError("Yandex rotation needs three addresses and three app passwords")
+    if len({email.lower() for email, _ in senders}) != len(senders):
+        raise RuntimeError("Yandex rotation needs three distinct addresses")
+    return senders
+
+
+def send_lead_email(lead: dict[str, Any], *, yandex_sender: tuple[str, str] | None = None) -> None:
+    if yandex_sender is None:
+        from_email, smtp_login, smtp_password, to_email = _get_mail_provider_settings()
+    else:
+        from_email, smtp_password = yandex_sender
+        smtp_login = from_email
+        to_email = _required_value(TO_EMAIL, "TO_EMAIL")
 
     payload = lead.get("payload") or {}
     if not isinstance(payload, dict):
@@ -41,6 +77,10 @@ def send_lead_email(lead: dict[str, Any]) -> None:
         message["X-UNISENDER-GO"] = json.dumps({"track_links": 0}, ensure_ascii=True)
     message.set_content(_build_message_body(payload=payload, received_at=lead.get("received_at")))
 
+    if yandex_sender is not None:
+        _send_rotating_yandex(message, smtp_login, smtp_password)
+        return
+
     if MAIL_PROVIDER == "yandex":
         with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS) as smtp:
             smtp.login(smtp_login, smtp_password)
@@ -53,6 +93,34 @@ def send_lead_email(lead: dict[str, Any]) -> None:
         smtp.ehlo()
         smtp.login(smtp_login, smtp_password)
         smtp.send_message(message)
+
+
+def _send_rotating_yandex(message: EmailMessage, login: str, password: str) -> None:
+    smtp = smtplib.SMTP_SSL(
+        SMTP_SERVER, SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS, context=ssl.create_default_context()
+    )
+    try:
+        try:
+            smtp.login(login, password)
+        except smtplib.SMTPAuthenticationError as exc:
+            raise YandexSenderRejected(str(exc)) from exc
+
+        try:
+            smtp.send_message(message)
+        except smtplib.SMTPSenderRefused as exc:
+            raise YandexSenderRejected(str(exc)) from exc
+        except smtplib.SMTPDataError as exc:
+            if b"recipient" in exc.smtp_error.lower():
+                raise
+            raise YandexSenderRejected(str(exc)) from exc
+        except smtplib.SMTPRecipientsRefused:
+            raise
+        except OSError as exc:
+            raise YandexDeliveryUncertain(f"Connection interrupted during send: {type(exc).__name__}") from exc
+    finally:
+        # A broken QUIT after accepting DATA must not trigger a retry.
+        with suppress(OSError):
+            smtp.close()
 
 
 def _get_mail_provider_settings() -> tuple[str, str, str, str]:
