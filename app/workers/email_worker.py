@@ -82,8 +82,8 @@ def _process_single_lead(lead: dict, yandex_senders: tuple[tuple[str, str], ...]
         return
 
     try:
-        send_lead_email(lead)
-        mark_email_sent(lead_id)
+        sender = send_lead_email(lead)
+        mark_email_sent(lead_id, sender)
         logger.info("Lead email sent: lead_id=%s", lead_id)
     except Exception as exc:
         _record_email_failure(lead_id, attempts, exc)
@@ -98,7 +98,7 @@ def _process_yandex_lead(lead, lead_id, attempts, senders) -> None:
             for attempt in range(1, len(senders) + 1):
                 sender = senders[index]
                 try:
-                    send_lead_email(lead, yandex_sender=sender)
+                    from_email = send_lead_email(lead, yandex_sender=sender)
                 except YandexSenderRejected as exc:
                     logger.warning("Yandex sender refused: lead_id=%s sender=%s error=%s", lead_id, sender[0], exc)
                     if attempt == len(senders):
@@ -113,7 +113,7 @@ def _process_yandex_lead(lead, lead_id, attempts, senders) -> None:
                 if sent_count == YANDEX_ROTATION_BATCH_SIZE:
                     next_index = (index + 1) % len(senders)
                     next_count = 0
-                complete_yandex_email(connection, lead_id, next_index, next_count)
+                complete_yandex_email(connection, lead_id, next_index, next_count, from_email)
                 break
     except YandexDeliveryUncertain as exc:
         logger.error("Yandex delivery uncertain: lead_id=%s sender=%s error=%s", lead_id, sender[0], exc)

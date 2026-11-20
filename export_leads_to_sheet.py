@@ -57,7 +57,7 @@ MSK_TZ = timezone(timedelta(hours=3))
 class LeadRow:
     lead_uid: str
     row_values: list[str]
-    email_status: str
+    email_status_text: str
 
 
 @dataclass(frozen=True)
@@ -240,6 +240,7 @@ def _fetch_recent_leads(now_utc: datetime, lookback_hours: int) -> list[LeadRow]
             provider_leads.c.payload,
             provider_leads.c.received_at,
             provider_leads.c.email_status,
+            provider_leads.c.email_sender,
         )
         .where(provider_leads.c.received_at >= cutoff)
         .order_by(provider_leads.c.received_at.asc(), provider_leads.c.id.asc())
@@ -259,6 +260,11 @@ def _fetch_recent_leads(now_utc: datetime, lookback_hours: int) -> list[LeadRow]
         if not isinstance(payload, dict):
             payload = {"raw_payload": _safe_text(payload)}
 
+        email_status_text = _safe_text(row.get("email_status"))
+        sender = _safe_text(row.get("email_sender"))
+        if email_status_text == "sent" and sender:
+            email_status_text = f"sent · {sender}"
+
         values = [
             _format_identification_time(payload, row.get("received_at")),
             f"Гость #{lead_uid}",
@@ -272,9 +278,9 @@ def _fetch_recent_leads(now_utc: datetime, lookback_hours: int) -> list[LeadRow]
             _get_utm_value(payload, "utm_content"),
             _get_utm_value(payload, "yclid"),
             _safe_text(payload.get("page")),
-            _safe_text(row.get("email_status")),
+            email_status_text,
         ]
-        result.append(LeadRow(lead_uid=lead_uid, row_values=values, email_status=_safe_text(row.get("email_status"))))
+        result.append(LeadRow(lead_uid=lead_uid, row_values=values, email_status_text=email_status_text))
 
     LOGGER.info(
         "Лиды из БД: total=%s with_uid=%s skipped_without_uid=%s",
@@ -461,7 +467,7 @@ def export_recent_leads_to_google_sheet() -> None:
             status_updates.append(
                 {
                     "range": f"'{row_ref.sheet_title}'!M{row_ref.row_number}",
-                    "values": [[lead.email_status]],
+                    "values": [[lead.email_status_text]],
                 }
             )
             continue

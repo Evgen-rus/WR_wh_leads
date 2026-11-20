@@ -1,9 +1,11 @@
 import smtplib
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, select
 
+import export_leads_to_sheet
 from app import database
 from app.services import mailer
 from app.workers import email_worker
@@ -25,7 +27,8 @@ class YandexRotationTests(unittest.TestCase):
     def add_leads(self, count):
         with database.engine.begin() as connection:
             connection.execute(database.provider_leads.insert(), [
-                {'id': n, 'request_format': 'json', 'payload': {}, 'headers': {}, 'email_status': 'processing'}
+                {'id': n, 'lead_uid': str(n), 'request_format': 'json', 'payload': {}, 'headers': {},
+                 'email_status': 'processing'}
                 for n in range(1, count + 1)
             ])
 
@@ -85,3 +88,20 @@ class YandexRotationTests(unittest.TestCase):
         self.assertEqual(self.statuses(), ['sent'])
         with database.engine.connect() as connection:
             self.assertIsNone(connection.execute(select(database.yandex_email_rotation)).first())
+
+    def test_sheet_displays_actual_sender_for_new_email_and_keeps_old_sent(self):
+        self.add_leads(3)
+        with database.engine.begin() as connection:
+            connection.execute(database.provider_leads.update().where(database.provider_leads.c.id == 1)
+                               .values(email_status='sent'))
+        self.smtp.send_message.side_effect = [smtplib.SMTPDataError(452, b'sender quota'), None]
+        email_worker._process_single_lead({'id': 2}, SENDERS)
+
+        with patch.object(export_leads_to_sheet, 'engine', database.engine):
+            rows = export_leads_to_sheet._fetch_recent_leads(datetime.now(timezone.utc), 1)
+
+        self.assertEqual([row.email_status_text for row in rows],
+                         ['sent', f'sent · {SENDERS[1][0]}', 'processing'])
+        for row in rows:
+            self.assertEqual(len(row.row_values), 13)
+            self.assertEqual(row.row_values[12], row.email_status_text)

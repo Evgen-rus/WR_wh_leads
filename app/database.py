@@ -45,6 +45,7 @@ provider_leads = Table(
     Column("email_attempts", Integer, nullable=False, server_default="0"),
     Column("email_last_error", Text, nullable=True),
     Column("email_sent_at", DateTime(timezone=True), nullable=True),
+    Column("email_sender", String(320), nullable=True),
 )
 
 yandex_email_rotation = Table(
@@ -64,6 +65,7 @@ def ensure_database() -> None:
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_attempts INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_last_error TEXT",
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMPTZ",
+        "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_sender VARCHAR(320)",
     ]
     deduplicate_existing_lead_uids_sql = """
     WITH ranked AS (
@@ -208,8 +210,8 @@ def reserve_yandex_email(lead_id: int) -> bool:
         return result.rowcount == 1
 
 
-def complete_yandex_email(connection, lead_id: int, sender_index: int, sent_count: int) -> None:
-    result = connection.execute(_email_sent_update(lead_id, "uncertain"))
+def complete_yandex_email(connection, lead_id: int, sender_index: int, sent_count: int, sender: str) -> None:
+    result = connection.execute(_email_sent_update(lead_id, "uncertain", sender))
     if result.rowcount != 1:
         raise RuntimeError(f"Missing in-flight Yandex email state for lead_id={lead_id}")
     connection.execute(
@@ -218,7 +220,7 @@ def complete_yandex_email(connection, lead_id: int, sender_index: int, sent_coun
     )
 
 
-def _email_sent_update(lead_id: int, previous_status: str):
+def _email_sent_update(lead_id: int, previous_status: str, sender: str):
     stmt = (
         update(provider_leads)
         .where(provider_leads.c.id == lead_id)
@@ -226,15 +228,16 @@ def _email_sent_update(lead_id: int, previous_status: str):
         .values(
             email_status="sent",
             email_sent_at=func.now(),
+            email_sender=sender,
             email_last_error=None,
         )
     )
     return stmt
 
 
-def mark_email_sent(lead_id: int) -> None:
+def mark_email_sent(lead_id: int, sender: str) -> None:
     with engine.begin() as connection:
-        connection.execute(_email_sent_update(lead_id, "processing"))
+        connection.execute(_email_sent_update(lead_id, "processing", sender))
 
 
 def mark_email_failed(lead_id: int, error_message: str, final: bool, *, previous_status: str = "processing") -> None:

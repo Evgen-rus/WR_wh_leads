@@ -57,7 +57,7 @@ def get_yandex_rotation_senders() -> tuple[tuple[str, str], ...]:
     return senders
 
 
-def send_lead_email(lead: dict[str, Any], *, yandex_sender: tuple[str, str] | None = None) -> None:
+def send_lead_email(lead: dict[str, Any], *, yandex_sender: tuple[str, str] | None = None) -> str:
     if yandex_sender is None:
         from_email, smtp_login, smtp_password, to_email = _get_mail_provider_settings()
     else:
@@ -79,13 +79,13 @@ def send_lead_email(lead: dict[str, Any], *, yandex_sender: tuple[str, str] | No
 
     if yandex_sender is not None:
         _send_rotating_yandex(message, smtp_login, smtp_password)
-        return
+        return from_email
 
     if MAIL_PROVIDER == "yandex":
         with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS) as smtp:
             smtp.login(smtp_login, smtp_password)
             smtp.send_message(message)
-        return
+        return from_email
 
     with smtplib.SMTP(UNIS_SMTP_HOST, UNIS_SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS) as smtp:
         smtp.ehlo()
@@ -93,6 +93,7 @@ def send_lead_email(lead: dict[str, Any], *, yandex_sender: tuple[str, str] | No
         smtp.ehlo()
         smtp.login(smtp_login, smtp_password)
         smtp.send_message(message)
+    return from_email
 
 
 def _send_rotating_yandex(message: EmailMessage, login: str, password: str) -> None:
