@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.config import EMAIL_MAX_ATTEMPTS, EMAIL_POLL_INTERVAL_SECONDS, EMAIL_SEND_DELAY_SECONDS
 from app.database import (
+    claim_evening_yandex_retry,
     claim_pending_email_leads,
     complete_yandex_email,
     defer_yandex_email,
@@ -62,6 +63,11 @@ def _run_worker() -> None:
                 continue
             # Claim one Yandex lead so a recipient limit leaves the rest of the queue untouched.
             leads = claim_pending_email_leads(batch_size=1 if yandex_senders else 20, max_attempts=EMAIL_MAX_ATTEMPTS)
+            if not leads and yandex_senders:
+                retry = claim_evening_yandex_retry(EMAIL_MAX_ATTEMPTS, datetime.now(timezone.utc))
+                if retry is not None:
+                    logger.info("Yandex evening retry: lead_id=%s", retry["id"])
+                    leads = [retry]
             if not leads:
                 _stop_event.wait(EMAIL_POLL_INTERVAL_SECONDS)
                 continue

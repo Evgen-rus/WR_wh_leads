@@ -115,6 +115,49 @@ class YandexRotationTests(unittest.TestCase):
         self.assertEqual(self.state(), (0, 1))
         self.assertEqual(self.statuses(), ['sent', 'processing'])
 
+    def test_evening_retry_requires_clear_queue_and_only_claims_confirmed_recipient_450_once(self):
+        self.add_leads(7)
+        leads = database.provider_leads
+        rotation = database.yandex_email_rotation
+        recipient_450 = "{'recipient@example.com': (450, b'Recipient has exceeded message rate limit')}"
+        evening = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)  # 18:00 in Novosibirsk
+
+        with database.engine.begin() as connection:
+            connection.execute(leads.update().where(leads.c.id.in_([1, 2, 3, 4, 7])).values(
+                email_status='failed', email_attempts=7, email_last_error=recipient_450))
+            connection.execute(leads.update().where(leads.c.id == 1).values(email_last_error="(450, b'sender limit')"))
+            connection.execute(leads.update().where(leads.c.id == 3).values(email_status='uncertain'))
+            connection.execute(leads.update().where(leads.c.id == 4).values(
+                email_last_error="(550, b'recipient rate limit reference 450')"))
+            connection.execute(leads.update().where(leads.c.id == 5).values(email_status='pending'))
+            connection.execute(rotation.insert().values(id=1, sender_index=2, sent_count=123,
+                recipient_retry_at=datetime.now(timezone.utc) + timedelta(minutes=5)))
+
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening))  # cooldown and queue
+        with database.engine.begin() as connection:
+            connection.execute(rotation.update().values(recipient_retry_at=None))
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening))  # pending and processing
+        with database.engine.begin() as connection:
+            connection.execute(leads.update().where(leads.c.id == 6).values(email_status='sent'))
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening))  # pending only
+        with database.engine.begin() as connection:
+            connection.execute(leads.update().where(leads.c.id == 5).values(email_status='sent'))
+            connection.execute(rotation.update().values(recipient_retry_at=datetime.now(timezone.utc) + timedelta(minutes=5)))
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening))  # cooldown only
+        with database.engine.begin() as connection:
+            connection.execute(rotation.update().values(recipient_retry_at=datetime.now(timezone.utc) - timedelta(seconds=5)))
+
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening - timedelta(seconds=1)))
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening + timedelta(hours=6)))
+        first = database.claim_evening_yandex_retry(7, evening)
+        self.assertEqual((first['id'], first['email_attempts']), (2, 6))
+        self.assertIsNone(database.claim_evening_yandex_retry(7, evening))  # one at a time
+        with database.engine.begin() as connection:
+            connection.execute(leads.update().where(leads.c.id == 2).values(email_status='failed', email_attempts=7))
+        self.assertEqual(database.claim_evening_yandex_retry(7, evening)['id'], 7)
+        self.assertEqual(self.state(), (2, 123))
+        self.assertEqual(self.statuses(), ['failed', 'failed', 'uncertain', 'failed', 'sent', 'sent', 'processing'])
+
     def test_unisender_ignores_yandex_settings(self):
         self.add_leads(1)
         with patch.multiple(mailer, MAIL_PROVIDER='unisender', UNIS_SMTP_USERNAME='unis-user',

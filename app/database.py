@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy import (
@@ -47,6 +48,7 @@ provider_leads = Table(
     Column("email_last_error", Text, nullable=True),
     Column("email_sent_at", DateTime(timezone=True), nullable=True),
     Column("email_sender", String(320), nullable=True),
+    Column("email_evening_retry_at", DateTime(timezone=True), nullable=True),
 )
 
 yandex_email_rotation = Table(
@@ -69,6 +71,7 @@ def ensure_database() -> None:
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_last_error TEXT",
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMPTZ",
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_sender VARCHAR(320)",
+        "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_evening_retry_at TIMESTAMPTZ",
         "ALTER TABLE yandex_email_rotation ADD COLUMN IF NOT EXISTS recipient_retry_at TIMESTAMPTZ",
         "ALTER TABLE yandex_email_rotation ADD COLUMN IF NOT EXISTS recipient_backoff_step INTEGER NOT NULL DEFAULT 0",
     ]
@@ -212,6 +215,40 @@ def _recipient_on_hold():
 def yandex_recipient_is_paused() -> bool:
     with engine.connect() as connection:
         return bool(connection.execute(select(_recipient_on_hold()).where(yandex_email_rotation.c.id == 1)).scalar())
+
+
+def claim_evening_yandex_retry(max_attempts: int, now: datetime) -> dict[str, Any] | None:
+    if max_attempts <= 0 or now.astimezone(ZoneInfo("Asia/Novosibirsk")).hour < 18:
+        return None
+
+    leads = provider_leads.c
+    queued = provider_leads.alias("queued").c
+    queue_busy = select(queued.id).where(queued.email_status.in_(("pending", "processing"))).exists()
+    candidate = (
+        select(leads.id)
+        .where(
+            leads.email_status == "failed",
+            leads.email_attempts > 0,
+            leads.email_sent_at.is_(None),
+            leads.email_evening_retry_at.is_(None),
+            leads.email_last_error.like("%(450,%"),
+            leads.email_last_error.ilike("%recipient%rate limit%"),
+            ~queue_busy,
+        )
+        .order_by(leads.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .scalar_subquery()
+    )
+    with lock_yandex_rotation() as (connection, state):
+        if state.recipient_paused:
+            return None
+        row = connection.execute(
+            update(provider_leads).where(leads.id == candidate)
+            .values(email_status="processing", email_attempts=max_attempts - 1, email_evening_retry_at=func.now())
+            .returning(leads.id, leads.payload, leads.received_at, leads.email_attempts)
+        ).mappings().one_or_none()
+    return dict(row) if row is not None else None
 
 
 def defer_yandex_email(connection, lead_id: int, error: str | None = None) -> None:
