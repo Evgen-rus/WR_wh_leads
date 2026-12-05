@@ -1,6 +1,8 @@
 import smtplib
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, select
@@ -188,3 +190,71 @@ class YandexRotationTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(len(row.row_values), 13)
             self.assertEqual(row.row_values[12], row.email_status_text)
+
+    def test_sheet_recovers_late_sends_after_outage_without_appending_old_leads(self):
+        exporter = export_leads_to_sheet
+        now = datetime(2026, 12, 5, 15, tzinfo=timezone.utc)
+        old = datetime(2026, 9, 30, 20, 50, tzinfo=timezone.utc)
+        confirmed = now - timedelta(hours=11)
+        self.add_leads(7)
+        leads = database.provider_leads
+        with database.engine.begin() as connection:
+            connection.execute(leads.update().where(leads.c.id <= 5).values(
+                received_at=old, email_status='sent', email_sent_at=confirmed, email_sender=SENDERS[1][0],
+            ))
+            connection.execute(leads.update().where(leads.c.id == 4).values(email_status='uncertain'))
+            connection.execute(leads.update().where(leads.c.id == 5).values(email_sent_at=old + timedelta(days=1)))
+            connection.execute(leads.update().where(leads.c.id == 6).values(received_at=now))
+            connection.execute(leads.update().where(leads.c.id == 7).values(
+                received_at=now - timedelta(days=1), email_status='sent',
+                email_sent_at=now - timedelta(hours=1), email_sender=SENDERS[2][0],
+            ))
+
+        checkpoint_dir = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        checkpoint = checkpoint_dir / 'sheets_export_test.checkpoint'
+        last_export_at = (now - timedelta(hours=12)).isoformat()
+        checkpoint.write_text(last_export_at, encoding='ascii')
+
+        self.enterContext(patch.dict('os.environ', {'GOOGLE_SHEET_ID': 'test', 'EXPORT_LEADS_LOOKBACK_HOURS': '10'}))
+        self.enterContext(patch.object(exporter, 'engine', database.engine))
+        self.enterContext(patch.object(exporter, 'CHECKPOINT_DIRECTORY', checkpoint_dir))
+        self.enterContext(patch.object(exporter, '_configure_logger'))
+        self.enterContext(patch.object(exporter, '_build_sheets_service'))
+        self.enterContext(patch.object(exporter, '_ensure_sheet', return_value=(1, 1000)))
+        self.enterContext(patch.object(exporter, '_sheet_exists', side_effect=lambda _, __, title: title == 'Октябрь 2026'))
+
+        sheet_values = {
+            "'Декабрь 2026'!B2:B": [['Гость #2'], ['Гость #7']],
+            "'Декабрь 2026'!M2:M": [[f'sent · {SENDERS[1][0]}'], ['failed']],
+            "'Октябрь 2026'!B2:B": [['Гость #1'], ['Гость #4'], ['Гость #5']],
+            "'Октябрь 2026'!M2:M": [['failed'], ['uncertain'], ['failed']],
+        }
+        writes = []
+
+        def google_call(operation, _, **kwargs):
+            if operation == 'spreadsheets.values.batchGet.uid_map':
+                return {'valueRanges': [{'values': sheet_values[a1]} for a1 in kwargs['ranges']]}
+            writes.append((operation, kwargs['body']))
+            if len(writes) == 1:
+                raise RuntimeError('Sheets unavailable')
+
+        with patch.object(exporter, '_retry_google_call', side_effect=google_call):
+            with self.assertRaisesRegex(RuntimeError, 'Sheets unavailable'):
+                exporter.export_recent_leads_to_google_sheet(now_utc=now)
+            self.assertEqual(checkpoint.read_text(encoding='ascii'), last_export_at)
+            exporter.export_recent_leads_to_google_sheet(now_utc=now)
+
+        expected_update = {
+            'valueInputOption': 'RAW',
+            'data': [
+                {'range': "'Октябрь 2026'!M2", 'values': [[f'sent · {SENDERS[1][0]}']]},
+                {'range': "'Декабрь 2026'!M3", 'values': [[f'sent · {SENDERS[2][0]}']]},
+            ],
+        }
+        self.assertEqual(writes[:2], [('spreadsheets.values.batchUpdate.statuses', expected_update)] * 2)
+        self.assertEqual(len(writes), 3)
+        append_operation, append_body = writes[2]
+        self.assertEqual(append_operation, 'spreadsheets.values.append.new_rows')
+        self.assertEqual([row[1] for row in append_body['values']], ['Гость #6'])
+        self.assertEqual(checkpoint.read_text(encoding='ascii'), now.isoformat())
+        self.smtp.send_message.assert_not_called()

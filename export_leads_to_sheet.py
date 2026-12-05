@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.config import CITY_LEADS, EMAIL_TIMEZONE_LABEL
 from app.database import engine, provider_leads
@@ -51,6 +51,7 @@ MONTH_NAMES_RU = {
 }
 LOGGER = logging.getLogger("export_leads_to_sheet")
 MSK_TZ = timezone(timedelta(hours=3))
+CHECKPOINT_DIRECTORY = Path("logs")
 
 
 @dataclass
@@ -58,12 +59,14 @@ class LeadRow:
     lead_uid: str
     row_values: list[str]
     email_status_text: str
+    status_only_sheet_titles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class SheetRowRef:
     sheet_title: str
     row_number: int
+    email_status_text: str = ""
 
 
 def _configure_logger() -> None:
@@ -232,18 +235,34 @@ def _format_identification_time(payload: dict[str, Any], received_at: Any) -> st
     return datetime.now().isoformat(sep=" ")
 
 
-def _fetch_recent_leads(now_utc: datetime, lookback_hours: int) -> list[LeadRow]:
-    cutoff = now_utc - timedelta(hours=lookback_hours)
+def _fetch_recent_leads(
+    now_utc: datetime, lookback_hours: int, last_export_at: datetime | None = None
+) -> list[LeadRow]:
+    lookback = timedelta(hours=lookback_hours)
+    cutoff = now_utc - lookback
+    sent_cutoff = min(now_utc, last_export_at or now_utc) - lookback
+    leads = provider_leads.c
     stmt = (
         select(
-            provider_leads.c.lead_uid,
-            provider_leads.c.payload,
-            provider_leads.c.received_at,
-            provider_leads.c.email_status,
-            provider_leads.c.email_sender,
+            leads.lead_uid,
+            leads.payload,
+            leads.received_at,
+            leads.email_status,
+            leads.email_sender,
+            (leads.received_at < cutoff).label("status_only"),
         )
-        .where(provider_leads.c.received_at >= cutoff)
-        .order_by(provider_leads.c.received_at.asc(), provider_leads.c.id.asc())
+        .where(
+            or_(
+                leads.received_at >= cutoff,
+                and_(
+                    leads.email_status == "sent",
+                    leads.email_sent_at >= sent_cutoff,
+                    leads.email_sender.is_not(None),
+                    leads.email_sender != "",
+                ),
+            )
+        )
+        .order_by(leads.received_at.asc(), leads.id.asc())
     )
     with engine.begin() as connection:
         rows = connection.execute(stmt).mappings().all()
@@ -256,14 +275,35 @@ def _fetch_recent_leads(now_utc: datetime, lookback_hours: int) -> list[LeadRow]
             skipped_without_uid += 1
             continue
 
-        payload = row.get("payload") or {}
-        if not isinstance(payload, dict):
-            payload = {"raw_payload": _safe_text(payload)}
-
         email_status_text = _safe_text(row.get("email_status"))
         sender = _safe_text(row.get("email_sender"))
         if email_status_text == "sent" and sender:
             email_status_text = f"sent · {sender}"
+
+        if row["status_only"]:
+            if sender:
+                received_at = row["received_at"]
+                if received_at.tzinfo is None:
+                    received_at = received_at.replace(tzinfo=timezone.utc)
+                received_msk = received_at.astimezone(MSK_TZ)
+                # The first export can cross midnight at the end of the month.
+                following_month = received_msk.replace(day=28) + timedelta(days=4)
+                result.append(
+                    LeadRow(
+                        lead_uid=lead_uid,
+                        row_values=[],
+                        email_status_text=email_status_text,
+                        status_only_sheet_titles=(
+                            _sheet_title_for_datetime(received_msk),
+                            _sheet_title_for_datetime(following_month),
+                        ),
+                    )
+                )
+            continue
+
+        payload = row.get("payload") or {}
+        if not isinstance(payload, dict):
+            payload = {"raw_payload": _safe_text(payload)}
 
         values = [
             _format_identification_time(payload, row.get("received_at")),
@@ -351,7 +391,7 @@ def _sheet_exists(service, spreadsheet_id: str, sheet_title: str) -> bool:
     return False
 
 
-def _read_existing_uid_map(service, spreadsheet_id: str, sheet_title: str) -> tuple[dict[str, int], int]:
+def _read_existing_uid_map(service, spreadsheet_id: str, sheet_title: str) -> tuple[dict[str, SheetRowRef], int]:
     result = _retry_google_call(
         "spreadsheets.values.batchGet.uid_map",
         service.spreadsheets().values().batchGet,
@@ -363,7 +403,7 @@ def _read_existing_uid_map(service, spreadsheet_id: str, sheet_title: str) -> tu
     status_values = (ranges[1].get("values") if len(ranges) > 1 else []) or []
 
     last_row = 1
-    uid_to_row: dict[str, int] = {}
+    uid_to_row: dict[str, SheetRowRef] = {}
     max_len = max(len(name_values), len(status_values))
     for idx in range(max_len):
         row_number = idx + 2
@@ -373,7 +413,7 @@ def _read_existing_uid_map(service, spreadsheet_id: str, sheet_title: str) -> tu
             last_row = row_number
         lead_uid = _extract_uid_from_name(name_cell)
         if lead_uid:
-            uid_to_row[lead_uid] = row_number
+            uid_to_row[lead_uid] = SheetRowRef(sheet_title, row_number, _safe_text(status_cell))
 
     LOGGER.info("Текущая карта листа: known_uids=%s last_row=%s", len(uid_to_row), last_row)
     return uid_to_row, last_row
@@ -407,7 +447,7 @@ def _ensure_enough_rows(service, spreadsheet_id: str, sheet_id: int, current_row
     return row_count
 
 
-def export_recent_leads_to_google_sheet() -> None:
+def export_recent_leads_to_google_sheet(*, now_utc: datetime | None = None) -> None:
     load_dotenv()
     _configure_logger()
 
@@ -420,7 +460,13 @@ def export_recent_leads_to_google_sheet() -> None:
 
     started = time.monotonic()
     spreadsheet_id = _required_env("GOOGLE_SHEET_ID")
-    now_utc = datetime.now(timezone.utc)
+    now_utc = now_utc or datetime.now(timezone.utc)
+    # Keep successful sends eligible across an exporter outage.
+    checkpoint = CHECKPOINT_DIRECTORY / f"sheets_export_{spreadsheet_id}.checkpoint"
+    try:
+        last_export_at = datetime.fromisoformat(checkpoint.read_text(encoding="ascii").strip())
+    except FileNotFoundError:
+        last_export_at = None
     sheet_title = _current_sheet_title(now_utc)
     previous_sheet_title = _previous_sheet_title(now_utc)
     LOGGER.info(
@@ -432,19 +478,12 @@ def export_recent_leads_to_google_sheet() -> None:
 
     service = _build_sheets_service()
     sheet_id, row_count = _ensure_sheet(service, spreadsheet_id, sheet_title)
-    existing_uid_map, last_row = _read_existing_uid_map(service, spreadsheet_id, sheet_title)
-    existing_uid_refs = {
-        lead_uid: SheetRowRef(sheet_title=sheet_title, row_number=row_number)
-        for lead_uid, row_number in existing_uid_map.items()
-    }
+    existing_uid_refs, last_row = _read_existing_uid_map(service, spreadsheet_id, sheet_title)
 
     if previous_sheet_title != sheet_title and _sheet_exists(service, spreadsheet_id, previous_sheet_title):
         previous_uid_map, _ = _read_existing_uid_map(service, spreadsheet_id, previous_sheet_title)
-        for lead_uid, row_number in previous_uid_map.items():
-            existing_uid_refs.setdefault(
-                lead_uid,
-                SheetRowRef(sheet_title=previous_sheet_title, row_number=row_number),
-            )
+        for lead_uid, row_ref in previous_uid_map.items():
+            existing_uid_refs.setdefault(lead_uid, row_ref)
         LOGGER.info(
             "Подключен предыдущий лист для дедупликации: title=%s known_uids=%s",
             previous_sheet_title,
@@ -453,16 +492,27 @@ def export_recent_leads_to_google_sheet() -> None:
     else:
         LOGGER.info("Предыдущий лист для дедупликации не найден: title=%s", previous_sheet_title)
 
-    leads = _fetch_recent_leads(now_utc, lookback_hours)
-    if not leads:
-        LOGGER.info("За последние %s ч. лидов с lead_uid не найдено.", lookback_hours)
-        return
-
+    leads = _fetch_recent_leads(now_utc, lookback_hours, last_export_at)
+    historical_uid_maps: dict[str, dict[str, SheetRowRef]] = {}
     status_updates = []
     append_rows = []
     append_count = 0
     for lead in leads:
         row_ref = existing_uid_refs.get(lead.lead_uid)
+        if lead.status_only_sheet_titles:
+            if row_ref is None:
+                for title in lead.status_only_sheet_titles:
+                    if title in (sheet_title, previous_sheet_title):
+                        continue
+                    if title not in historical_uid_maps:
+                        historical_uid_maps[title] = {}
+                        if _sheet_exists(service, spreadsheet_id, title):
+                            historical_uid_maps[title], _ = _read_existing_uid_map(service, spreadsheet_id, title)
+                    row_ref = historical_uid_maps[title].get(lead.lead_uid)
+                    if row_ref is not None:
+                        break
+            if row_ref is None or row_ref.email_status_text != "failed":
+                continue
         if row_ref:
             status_updates.append(
                 {
@@ -504,6 +554,11 @@ def export_recent_leads_to_google_sheet() -> None:
             body={"values": append_rows},
         )
         LOGGER.info("Добавлены новые строки: rows=%s", len(append_rows))
+
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    temporary_checkpoint = checkpoint.with_suffix(".tmp")
+    temporary_checkpoint.write_text(now_utc.isoformat(), encoding="ascii")
+    temporary_checkpoint.replace(checkpoint)
 
     duration = time.monotonic() - started
     LOGGER.info(
