@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -54,6 +55,8 @@ yandex_email_rotation = Table(
     Column("id", Integer, primary_key=True),
     Column("sender_index", Integer, nullable=False),
     Column("sent_count", Integer, nullable=False),
+    Column("recipient_retry_at", DateTime(timezone=True), nullable=True),
+    Column("recipient_backoff_step", Integer, nullable=False, server_default="0"),
 )
 
 
@@ -66,6 +69,8 @@ def ensure_database() -> None:
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_last_error TEXT",
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMPTZ",
         "ALTER TABLE provider_leads ADD COLUMN IF NOT EXISTS email_sender VARCHAR(320)",
+        "ALTER TABLE yandex_email_rotation ADD COLUMN IF NOT EXISTS recipient_retry_at TIMESTAMPTZ",
+        "ALTER TABLE yandex_email_rotation ADD COLUMN IF NOT EXISTS recipient_backoff_step INTEGER NOT NULL DEFAULT 0",
     ]
     deduplicate_existing_lead_uids_sql = """
     WITH ranked AS (
@@ -194,9 +199,33 @@ def lock_yandex_rotation():
             .on_conflict_do_nothing(index_elements=[yandex_email_rotation.c.id])
         )
         state = connection.execute(
-            select(yandex_email_rotation).where(yandex_email_rotation.c.id == 1).with_for_update()
+            select(yandex_email_rotation, _recipient_on_hold().label("recipient_paused"))
+            .where(yandex_email_rotation.c.id == 1).with_for_update()
         ).one()
-        yield connection, state.sender_index, state.sent_count
+        yield connection, state
+
+
+def _recipient_on_hold():
+    return yandex_email_rotation.c.recipient_retry_at > func.now()
+
+
+def yandex_recipient_is_paused() -> bool:
+    with engine.connect() as connection:
+        return bool(connection.execute(select(_recipient_on_hold()).where(yandex_email_rotation.c.id == 1)).scalar())
+
+
+def defer_yandex_email(connection, lead_id: int, error: str | None = None) -> None:
+    connection.execute(
+        update(provider_leads).where(provider_leads.c.id == lead_id, provider_leads.c.email_status == "uncertain")
+        .values(email_status="pending", email_last_error=error)
+    )
+
+
+def pause_yandex_recipient(connection, retry_at: datetime, next_step: int) -> None:
+    connection.execute(
+        update(yandex_email_rotation).where(yandex_email_rotation.c.id == 1)
+        .values(recipient_retry_at=retry_at, recipient_backoff_step=next_step)
+    )
 
 
 def reserve_yandex_email(lead_id: int) -> bool:
@@ -216,7 +245,7 @@ def complete_yandex_email(connection, lead_id: int, sender_index: int, sent_coun
         raise RuntimeError(f"Missing in-flight Yandex email state for lead_id={lead_id}")
     connection.execute(
         update(yandex_email_rotation).where(yandex_email_rotation.c.id == 1)
-        .values(sender_index=sender_index, sent_count=sent_count)
+        .values(sender_index=sender_index, sent_count=sent_count, recipient_retry_at=None, recipient_backoff_step=0)
     )
 
 

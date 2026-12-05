@@ -1,6 +1,6 @@
 import smtplib
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, select
@@ -34,7 +34,8 @@ class YandexRotationTests(unittest.TestCase):
 
     def state(self):
         with database.engine.connect() as connection:
-            return connection.execute(select(database.yandex_email_rotation)).one()[1:]
+            rotation = database.yandex_email_rotation.c
+            return connection.execute(select(rotation.sender_index, rotation.sent_count)).one()
 
     def statuses(self):
         with database.engine.connect() as connection:
@@ -67,13 +68,52 @@ class YandexRotationTests(unittest.TestCase):
 
     def test_all_senders_rejected_and_recipient_refused_use_normal_retries(self):
         self.add_leads(2)
-        recipient_error = smtplib.SMTPRecipientsRefused({'recipient@example.com': (450, b'rate limit')})
+        recipient_error = smtplib.SMTPRecipientsRefused({'recipient@example.com': (550, b'address rejected')})
         self.smtp.send_message.side_effect = [smtplib.SMTPDataError(452, b'sender quota')] * 3 + [recipient_error]
         email_worker._process_single_lead({'id': 1}, SENDERS)
         email_worker._process_single_lead({'id': 2}, SENDERS)
 
         self.assertEqual([call.args for call in self.smtp.login.call_args_list], [*SENDERS, SENDERS[0]])
         self.assertEqual(self.statuses(), ['pending', 'pending'])
+
+    def test_recipient_450_pauses_the_queue_without_using_attempts_and_then_recovers(self):
+        self.add_leads(2)
+        refusal = smtplib.SMTPRecipientsRefused({'recipient@example.com': (450, b'recipient rate limit')})
+        data_refusal = smtplib.SMTPDataError(450, b'recipient rate limit')
+        self.smtp.send_message.side_effect = [refusal, data_refusal, refusal, refusal, refusal, None]
+        rotation = database.yandex_email_rotation
+        leads = database.provider_leads
+        lead = {'id': 1, 'email_attempts': 2}
+        with database.engine.begin() as connection:
+            connection.execute(leads.update().where(leads.c.id == 1).values(email_attempts=2))
+
+        for i, minutes in enumerate((5, 10, 20, 40, 40), 1):
+            email_worker._process_single_lead(lead, SENDERS)
+            self.assertTrue(database.yandex_recipient_is_paused())
+            self.assertEqual(self.state(), (0, 0))
+            with database.engine.connect() as connection:
+                retry_at = connection.execute(select(rotation.c.recipient_retry_at)).scalar_one()
+                remaining = retry_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+                self.assertAlmostEqual(remaining.total_seconds(), minutes * 60, delta=5)
+            email_worker._process_single_lead({'id': 2}, SENDERS)
+            self.assertEqual(self.smtp.send_message.call_count, i)
+            self.assertEqual(self.statuses(), ['pending', 'pending'])
+
+            with database.engine.begin() as connection:
+                connection.execute(rotation.update().values(recipient_retry_at=datetime.now(timezone.utc) - timedelta(seconds=5)))
+                connection.execute(leads.update().values(email_status='processing'))
+            self.assertFalse(database.yandex_recipient_is_paused())
+
+        email_worker._process_single_lead(lead, SENDERS)
+        self.assertEqual([call.args for call in self.smtp.login.call_args_list], [SENDERS[0]] * 6)
+        with database.engine.connect() as connection:
+            snapshot = connection.execute(select(rotation)).one()
+            self.assertIsNone(snapshot.recipient_retry_at)
+            self.assertEqual(snapshot.recipient_backoff_step, 0)
+            attempts = connection.execute(select(leads.c.email_attempts).order_by(leads.c.id)).scalars().all()
+        self.assertEqual(attempts, [2, 0])
+        self.assertEqual(self.state(), (0, 1))
+        self.assertEqual(self.statuses(), ['sent', 'processing'])
 
     def test_unisender_ignores_yandex_settings(self):
         self.add_leads(1)

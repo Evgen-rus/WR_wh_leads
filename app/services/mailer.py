@@ -40,6 +40,10 @@ class YandexDeliveryUncertain(smtplib.SMTPException):
     pass
 
 
+class YandexRecipientRateLimited(smtplib.SMTPException):
+    pass
+
+
 def get_yandex_rotation_senders() -> tuple[tuple[str, str], ...]:
     if MAIL_PROVIDER != "yandex":
         return ()
@@ -112,9 +116,13 @@ def _send_rotating_yandex(message: EmailMessage, login: str, password: str) -> N
             raise YandexSenderRejected(str(exc)) from exc
         except smtplib.SMTPDataError as exc:
             if b"recipient" in exc.smtp_error.lower():
+                if exc.smtp_code == 450:
+                    raise YandexRecipientRateLimited(str(exc)) from exc
                 raise
             raise YandexSenderRejected(str(exc)) from exc
-        except smtplib.SMTPRecipientsRefused:
+        except smtplib.SMTPRecipientsRefused as exc:
+            if any(code == 450 for code, _ in exc.recipients.values()):
+                raise YandexRecipientRateLimited(str(exc)) from exc
             raise
         except OSError as exc:
             raise YandexDeliveryUncertain(f"Connection interrupted during send: {type(exc).__name__}") from exc
