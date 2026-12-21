@@ -54,6 +54,14 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(db.scalar(select(provider_leads.c.email_status).where(provider_leads.c.id == 2)), "sent")
 
     def test_excluded_domain(self):
+        import export_leads_to_sheet as sheets
+        with self.engine.begin() as db:
+            db.execute(provider_leads.update().where(provider_leads.c.id == 2).values(
+                site="capreg.ru", email_status="excluded", email_last_error=worker.EXCLUSION_REASON))
+        with patch.object(sheets, "engine", self.engine):
+            rows = {r.lead_uid: r for r in sheets._fetch_recent_leads(self.now, 1)}
+        self.assertIn("capreg.ru", rows["2"].row_values[12])
+        self.assertEqual(rows["3"].row_values[13], worker.UNASSIGNED_REASON)
         self.assertTrue(worker.delivery_excluded("CAPREG.RU", None))
         self.assertTrue(worker.delivery_excluded("", "https://www.capreg.ru/path"))
         self.assertFalse(worker.delivery_excluded("notcapreg.ru", "https://other.ru/?ref=capreg.ru"))

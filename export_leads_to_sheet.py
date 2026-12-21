@@ -17,7 +17,7 @@ from googleapiclient.errors import HttpError
 from sqlalchemy import and_, or_, select
 
 from app.config import CITY_LEADS, EMAIL_TIMEZONE_LABEL
-from app.database import engine, leadgost, provider_leads
+from app.database import EXCLUSION_REASON, UNASSIGNED_REASON, engine, leadgost, provider_leads
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 HEADER = [
@@ -252,6 +252,8 @@ def _fetch_recent_leads(
             leads.received_at,
             leads.email_status,
             leads.email_sender,
+            leads.email_last_error,
+            leadgost.c.error,
             leadgost.c.status,
             leadgost.c.channel,
             (leads.received_at < cutoff).label("status_only"),
@@ -283,11 +285,17 @@ def _fetch_recent_leads(
             continue
 
         email_status_text = _safe_text(row.get("email_status"))
+        if email_status_text == "excluded":
+            email_status_text = f"Не отправлено · {row['email_last_error'] or EXCLUSION_REASON}"
         sender = _safe_text(row.get("email_sender"))
         if email_status_text == "sent" and sender:
             email_status_text = f"sent · {sender}"
 
         api_status = row["status"] or ""
+        if api_status == "excluded":
+            api_status = f"Не отправлено · {row['error'] or EXCLUSION_REASON}"
+        elif api_status == "unassigned":
+            api_status = row["error"] or UNASSIGNED_REASON
         if row["channel"]:
             api_status += f" · {row['channel']}"
         if row["status_only"]:

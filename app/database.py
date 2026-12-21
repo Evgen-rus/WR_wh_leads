@@ -117,6 +117,10 @@ def ensure_database() -> None:
         connection.execute(text(create_unique_index_sql))
 
 
+EXCLUSION_REASON = "capreg.ru исключён из рассылки — сайт не относится к Эстейт Лиге"
+UNASSIGNED_REASON = "Для домена не назначен канал API"
+
+
 def delivery_excluded(site, page):
     for value in (site, page):
         raw = str(value or "").strip()
@@ -133,6 +137,7 @@ def delivery_excluded(site, page):
 def save_lead(payload: dict[str, Any], headers: dict[str, Any], request_format: str) -> tuple[int, bool]:
     lead_uid = str(payload.get("uuid") or payload.get("vid") or "").strip()
     site = str(payload.get("site") or "")
+    excluded = delivery_excluded(site, payload.get("page"))
 
     stmt = (
         pg_insert(provider_leads)
@@ -142,9 +147,9 @@ def save_lead(payload: dict[str, Any], headers: dict[str, Any], request_format: 
             request_format=request_format,
             payload=payload,
             headers=headers,
-            email_status="excluded" if delivery_excluded(site, payload.get("page")) else "pending",
+            email_status="excluded" if excluded else "pending",
             email_attempts=0,
-            email_last_error=None,
+            email_last_error=EXCLUSION_REASON if excluded else None,
             email_sent_at=None,
         )
         .on_conflict_do_nothing(

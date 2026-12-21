@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import CITY_LEADS, EMAIL_TIMEZONE_LABEL
-from app.database import delivery_excluded, engine, leadgost, provider_leads
+from app.database import EXCLUSION_REASON, UNASSIGNED_REASON, delivery_excluded, engine, leadgost, provider_leads
 from app.services.mailer import _extract_first_phone, _get_utm_value
 
 ROUTES = Path(__file__).resolve().parents[2] / "domains.yaml"
@@ -66,10 +66,11 @@ def enqueue(start, routes):
         items = []
         for row in conn.execute(query):
             if delivery_excluded(row.site, row.payload.get("page")):
-                items.append(dict(lead_id=row.id, channel=None, status="excluded"))
+                items.append(dict(lead_id=row.id, channel=None, status="excluded", error=EXCLUSION_REASON))
                 continue
             channel = channel_for(row, routes)
-            items.append(dict(lead_id=row.id, channel=channel, status="pending" if channel else "unassigned"))
+            items.append(dict(lead_id=row.id, channel=channel, status="pending" if channel else "unassigned",
+                              error=None if channel else UNASSIGNED_REASON))
         if items:
             conn.execute(insert(leadgost).on_conflict_do_nothing(), items)
 
