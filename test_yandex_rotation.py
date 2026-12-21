@@ -188,7 +188,8 @@ class YandexRotationTests(unittest.TestCase):
         self.assertEqual([row.email_status_text for row in rows],
                          ['sent', f'sent · {SENDERS[1][0]}', 'processing'])
         for row in rows:
-            self.assertEqual(len(row.row_values), 13)
+            self.assertEqual(len(row.row_values), 14)
+            self.assertEqual(row.row_values[13], '')
             self.assertEqual(row.row_values[12], row.email_status_text)
 
     def test_sheet_recovers_late_sends_after_outage_without_appending_old_leads(self):
@@ -220,14 +221,17 @@ class YandexRotationTests(unittest.TestCase):
         self.enterContext(patch.object(exporter, 'CHECKPOINT_DIRECTORY', checkpoint_dir))
         self.enterContext(patch.object(exporter, '_configure_logger'))
         self.enterContext(patch.object(exporter, '_build_sheets_service'))
-        self.enterContext(patch.object(exporter, '_ensure_sheet', return_value=(1, 1000)))
-        self.enterContext(patch.object(exporter, '_sheet_exists', side_effect=lambda _, __, title: title == 'Октябрь 2026'))
+        widths = {'Декабрь 2026': 14, 'Октябрь 2026': 13}
+        self.enterContext(patch.object(exporter, '_ensure_sheet', return_value=(1, 1000, widths)))
+        with database.engine.begin() as connection:
+            connection.execute(database.leadgost.insert().values(
+                lead_id=7, status='sent', channel='dubai', updated_at=now))
 
         sheet_values = {
             "'Декабрь 2026'!B2:B": [['Гость #2'], ['Гость #7']],
-            "'Декабрь 2026'!M2:M": [[f'sent · {SENDERS[1][0]}'], ['failed']],
+            "'Декабрь 2026'!M1:N": [exporter.HEADER[-2:], [f'sent · {SENDERS[1][0]}'], ['failed']],
             "'Октябрь 2026'!B2:B": [['Гость #1'], ['Гость #4'], ['Гость #5']],
-            "'Октябрь 2026'!M2:M": [['failed'], ['uncertain'], ['failed']],
+            "'Октябрь 2026'!M1:M": [['Статус почта'], ['failed'], ['uncertain'], ['failed']],
         }
         writes = []
 
@@ -249,6 +253,7 @@ class YandexRotationTests(unittest.TestCase):
             'data': [
                 {'range': "'Октябрь 2026'!M2", 'values': [[f'sent · {SENDERS[1][0]}']]},
                 {'range': "'Декабрь 2026'!M3", 'values': [[f'sent · {SENDERS[2][0]}']]},
+                {'range': "'Декабрь 2026'!N3", 'values': [['sent · dubai']]},
             ],
         }
         self.assertEqual(writes[:2], [('spreadsheets.values.batchUpdate.statuses', expected_update)] * 2)

@@ -51,6 +51,17 @@ provider_leads = Table(
     Column("email_evening_retry_at", DateTime(timezone=True), nullable=True),
 )
 
+leadgost = Table(
+    "leadgost_delivery", metadata,
+    Column("lead_id", Integer, primary_key=True, autoincrement=False),
+    Column("channel", String(32)),
+    Column("status", String(32), nullable=False),
+    Column("attempts", Integer, nullable=False, server_default="0"),
+    Column("next_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("error", String(100)),
+)
+
 yandex_email_rotation = Table(
     "yandex_email_rotation",
     metadata,

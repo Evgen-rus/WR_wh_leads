@@ -1,0 +1,14 @@
+[Unit]
+Description=Estate Liga Leadgost API delivery
+After=network-online.target postgresql.service
+
+[Service]
+WorkingDirectory=/opt/WR_wh_leads
+ExecStart=/opt/WR_wh_leads/venv/bin/python -m app.workers.leadgost
+Restart=on-failure
+RestartSec=15
+Nice=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

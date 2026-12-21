@@ -17,7 +17,7 @@ from googleapiclient.errors import HttpError
 from sqlalchemy import and_, or_, select
 
 from app.config import CITY_LEADS, EMAIL_TIMEZONE_LABEL
-from app.database import engine, provider_leads
+from app.database import engine, leadgost, provider_leads
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 HEADER = [
@@ -34,6 +34,7 @@ HEADER = [
     "yclid",
     "URL",
     "Статус почта",
+    "Статус API",
 ]
 MONTH_NAMES_RU = {
     1: "Январь",
@@ -60,6 +61,7 @@ class LeadRow:
     row_values: list[str]
     email_status_text: str
     status_only_sheet_titles: tuple[str, ...] = ()
+    api_status_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,7 @@ class SheetRowRef:
     sheet_title: str
     row_number: int
     email_status_text: str = ""
+    api_status_text: str = ""
 
 
 def _configure_logger() -> None:
@@ -249,11 +252,15 @@ def _fetch_recent_leads(
             leads.received_at,
             leads.email_status,
             leads.email_sender,
+            leadgost.c.status,
+            leadgost.c.channel,
             (leads.received_at < cutoff).label("status_only"),
         )
+        .outerjoin(leadgost, leadgost.c.lead_id == leads.id)
         .where(
             or_(
                 leads.received_at >= cutoff,
+                leadgost.c.updated_at >= sent_cutoff,
                 and_(
                     leads.email_status == "sent",
                     leads.email_sent_at >= sent_cutoff,
@@ -280,8 +287,11 @@ def _fetch_recent_leads(
         if email_status_text == "sent" and sender:
             email_status_text = f"sent · {sender}"
 
+        api_status = row["status"] or ""
+        if row["channel"]:
+            api_status += f" · {row['channel']}"
         if row["status_only"]:
-            if sender:
+            if sender or api_status:
                 received_at = row["received_at"]
                 if received_at.tzinfo is None:
                     received_at = received_at.replace(tzinfo=timezone.utc)
@@ -293,6 +303,7 @@ def _fetch_recent_leads(
                         lead_uid=lead_uid,
                         row_values=[],
                         email_status_text=email_status_text,
+                        api_status_text=api_status,
                         status_only_sheet_titles=(
                             _sheet_title_for_datetime(received_msk),
                             _sheet_title_for_datetime(following_month),
@@ -319,8 +330,9 @@ def _fetch_recent_leads(
             _get_utm_value(payload, "yclid"),
             _safe_text(payload.get("page")),
             email_status_text,
+            api_status,
         ]
-        result.append(LeadRow(lead_uid=lead_uid, row_values=values, email_status_text=email_status_text))
+        result.append(LeadRow(lead_uid, values, email_status_text, api_status_text=api_status))
 
     LOGGER.info(
         "Лиды из БД: total=%s with_uid=%s skipped_without_uid=%s",
@@ -331,18 +343,28 @@ def _fetch_recent_leads(
     return result
 
 
-def _ensure_sheet(service, spreadsheet_id: str, sheet_title: str) -> tuple[int, int]:
+def _ensure_sheet(service, spreadsheet_id: str, sheet_title: str) -> tuple[int, int, dict[str, int]]:
     spreadsheet = _retry_google_call(
         "spreadsheets.get",
         service.spreadsheets().get,
         spreadsheetId=spreadsheet_id,
     )
+    widths = {s["properties"]["title"]: s["properties"].get("gridProperties", {}).get("columnCount", 0)
+              for s in spreadsheet.get("sheets", [])}
     for sheet in spreadsheet.get("sheets", []):
         props = sheet.get("properties", {})
         if props.get("title") == sheet_title:
             row_count = int(props.get("gridProperties", {}).get("rowCount", 1000))
             LOGGER.info("Лист найден: title=%s sheet_id=%s row_count=%s", sheet_title, props.get("sheetId"), row_count)
-            return int(props["sheetId"]), row_count
+            if widths[sheet_title] == 13:
+                _retry_google_call(
+                    "add API column", service.spreadsheets().batchUpdate, spreadsheetId=spreadsheet_id,
+                    body={"requests": [{"appendDimension": {
+                        "sheetId": props["sheetId"], "dimension": "COLUMNS", "length": 1,
+                    }}]},
+                )
+                widths[sheet_title] = 14
+            return int(props["sheetId"]), row_count, widths
 
     LOGGER.info("Лист отсутствует, создаю: title=%s", sheet_title)
     add_result = _retry_google_call(
@@ -370,37 +392,37 @@ def _ensure_sheet(service, spreadsheet_id: str, sheet_title: str) -> tuple[int, 
         "spreadsheets.values.update.header",
         service.spreadsheets().values().update,
         spreadsheetId=spreadsheet_id,
-        range=f"'{sheet_title}'!A1:M1",
+        range=f"'{sheet_title}'!A1:N1",
         valueInputOption="RAW",
         body={"values": [HEADER]},
     )
     LOGGER.info("Лист создан: title=%s sheet_id=%s", sheet_title, sheet_id)
-    return sheet_id, 1001
+    widths[sheet_title] = len(HEADER)
+    return sheet_id, 1001, widths
 
 
-def _sheet_exists(service, spreadsheet_id: str, sheet_title: str) -> bool:
-    spreadsheet = _retry_google_call(
-        "spreadsheets.get.sheet_exists",
-        service.spreadsheets().get,
-        spreadsheetId=spreadsheet_id,
-    )
-    for sheet in spreadsheet.get("sheets", []):
-        props = sheet.get("properties", {})
-        if props.get("title") == sheet_title:
-            return True
-    return False
-
-
-def _read_existing_uid_map(service, spreadsheet_id: str, sheet_title: str) -> tuple[dict[str, SheetRowRef], int]:
+def _read_existing_uid_map(service, spreadsheet_id, sheet_title, widths, updates):
+    has_api = widths[sheet_title] >= 14
+    status_range = "M1:N" if has_api else "M1:M"
     result = _retry_google_call(
         "spreadsheets.values.batchGet.uid_map",
         service.spreadsheets().values().batchGet,
         spreadsheetId=spreadsheet_id,
-        ranges=[f"'{sheet_title}'!B2:B", f"'{sheet_title}'!M2:M"],
+        ranges=[f"'{sheet_title}'!B2:B", f"'{sheet_title}'!{status_range}"],
     )
     ranges = result.get("valueRanges", [])
     name_values = (ranges[0].get("values") if len(ranges) > 0 else []) or []
     status_values = (ranges[1].get("values") if len(ranges) > 1 else []) or []
+    header = status_values[0] if status_values else []
+    if has_api:
+        title = header[1] if len(header) > 1 else ""
+        if title and title != HEADER[-1]:
+            raise ValueError(f"Column N already in use on {sheet_title}")
+        if not title:
+            if any(len(values) > 1 and values[1] for values in status_values[1:]):
+                raise ValueError(f"Unexpected data in column N on {sheet_title}")
+            updates.append({"range": f"'{sheet_title}'!N1", "values": [[HEADER[-1]]]})
+    status_values = status_values[1:]
 
     last_row = 1
     uid_to_row: dict[str, SheetRowRef] = {}
@@ -413,7 +435,9 @@ def _read_existing_uid_map(service, spreadsheet_id: str, sheet_title: str) -> tu
             last_row = row_number
         lead_uid = _extract_uid_from_name(name_cell)
         if lead_uid:
-            uid_to_row[lead_uid] = SheetRowRef(sheet_title, row_number, _safe_text(status_cell))
+            pair = status_values[idx] if idx < len(status_values) else []
+            api = _safe_text(pair[1]) if len(pair) > 1 else ""
+            uid_to_row[lead_uid] = SheetRowRef(sheet_title, row_number, _safe_text(status_cell), api)
 
     LOGGER.info("Текущая карта листа: known_uids=%s last_row=%s", len(uid_to_row), last_row)
     return uid_to_row, last_row
@@ -477,11 +501,12 @@ def export_recent_leads_to_google_sheet(*, now_utc: datetime | None = None) -> N
     )
 
     service = _build_sheets_service()
-    sheet_id, row_count = _ensure_sheet(service, spreadsheet_id, sheet_title)
-    existing_uid_refs, last_row = _read_existing_uid_map(service, spreadsheet_id, sheet_title)
+    sheet_id, row_count, widths = _ensure_sheet(service, spreadsheet_id, sheet_title)
+    status_updates = []
+    existing_uid_refs, last_row = _read_existing_uid_map(service, spreadsheet_id, sheet_title, widths, status_updates)
 
-    if previous_sheet_title != sheet_title and _sheet_exists(service, spreadsheet_id, previous_sheet_title):
-        previous_uid_map, _ = _read_existing_uid_map(service, spreadsheet_id, previous_sheet_title)
+    if previous_sheet_title in widths:
+        previous_uid_map, _ = _read_existing_uid_map(service, spreadsheet_id, previous_sheet_title, widths, status_updates)
         for lead_uid, row_ref in previous_uid_map.items():
             existing_uid_refs.setdefault(lead_uid, row_ref)
         LOGGER.info(
@@ -494,7 +519,6 @@ def export_recent_leads_to_google_sheet(*, now_utc: datetime | None = None) -> N
 
     leads = _fetch_recent_leads(now_utc, lookback_hours, last_export_at)
     historical_uid_maps: dict[str, dict[str, SheetRowRef]] = {}
-    status_updates = []
     append_rows = []
     append_count = 0
     for lead in leads:
@@ -506,20 +530,26 @@ def export_recent_leads_to_google_sheet(*, now_utc: datetime | None = None) -> N
                         continue
                     if title not in historical_uid_maps:
                         historical_uid_maps[title] = {}
-                        if _sheet_exists(service, spreadsheet_id, title):
-                            historical_uid_maps[title], _ = _read_existing_uid_map(service, spreadsheet_id, title)
+                        if title in widths:
+                            historical_uid_maps[title], _ = _read_existing_uid_map(
+                                service, spreadsheet_id, title, widths, status_updates
+                            )
                     row_ref = historical_uid_maps[title].get(lead.lead_uid)
                     if row_ref is not None:
                         break
-            if row_ref is None or row_ref.email_status_text != "failed":
+            if row_ref is None:
                 continue
         if row_ref:
-            status_updates.append(
-                {
-                    "range": f"'{row_ref.sheet_title}'!M{row_ref.row_number}",
-                    "values": [[lead.email_status_text]],
-                }
-            )
+            mail = lead.email_status_text
+            if lead.status_only_sheet_titles and not (row_ref.email_status_text == "failed" and mail.startswith("sent · ")):
+                mail = ""
+            for column, value, current in (("M", mail, row_ref.email_status_text),
+                                           ("N", lead.api_status_text, row_ref.api_status_text)):
+                if value and value != current and (column == "M" or widths[row_ref.sheet_title] >= 14):
+                    status_updates.append({
+                        "range": f"'{row_ref.sheet_title}'!{column}{row_ref.row_number}",
+                        "values": [[value]],
+                    })
             continue
 
         append_rows.append(lead.row_values)
@@ -548,7 +578,7 @@ def export_recent_leads_to_google_sheet(*, now_utc: datetime | None = None) -> N
             "spreadsheets.values.append.new_rows",
             service.spreadsheets().values().append,
             spreadsheetId=spreadsheet_id,
-            range=f"'{sheet_title}'!A:M",
+            range=f"'{sheet_title}'!A:N",
             valueInputOption="RAW",
             insertDataOption="INSERT_ROWS",
             body={"values": append_rows},
