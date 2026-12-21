@@ -53,6 +53,11 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(db.scalar(select(leadgost.c.status).where(leadgost.c.lead_id == 2)), "sent")
             self.assertEqual(db.scalar(select(provider_leads.c.email_status).where(provider_leads.c.id == 2)), "sent")
 
+    def test_excluded_domain(self):
+        self.assertTrue(worker.delivery_excluded("CAPREG.RU", None))
+        self.assertTrue(worker.delivery_excluded("", "https://www.capreg.ru/path"))
+        self.assertFalse(worker.delivery_excluded("notcapreg.ru", "https://other.ru/?ref=capreg.ru"))
+
     def test_disabled_and_invalid_routes(self):
         with patch.dict("os.environ", LEADGOST_ENABLED="false"):
             worker.main()

@@ -1,10 +1,14 @@
 # Переместите домен в нужный раздел. Пустой раздел можно оставить без списка.
 dubai:
+  - astonmartinresidence.ru
+  - damac-bay-2.ru
+  - damacbay-2.ru
+  - kempinski-marina.ru
 homeliga:
+  - island-dubai.ru
 thailand:
 moscow:
 unassigned:
-  - astonmartinresidence.ru
   - autograph-collection.ru
   - baccaratdubai.ru
   - beach-walk-dubai.ru
@@ -12,7 +16,6 @@ unassigned:
   - beachfront-uae.ru
   - binghatti-phantom.estate-dubai.ae
   - bluewaters-bay.ru
-  - capreg.ru
   - cavalli-couture.estate-dubai.ae
   - cavalli-couture.ru
   - cove-edition-i.ru
@@ -21,7 +24,6 @@ unassigned:
   - damac-hills-dubai.ru
   - damac-lagoons-dubai.ru
   - damac-sapphire.ru
-  - damacbay-2.ru
   - damaccasa-dubai.ru
   - damacriverside.ru
   - dg1living.ru
@@ -36,8 +38,6 @@ unassigned:
   - harrisonilamer.ru
   - homeliga.ae
   - imtiaz-beach-walk-3.ru
-  - island-dubai.ru
-  - kempinski-marina.ru
   - mamsha-palm.ru
   - maryam-island.ru
   - mjl-dubai.ru

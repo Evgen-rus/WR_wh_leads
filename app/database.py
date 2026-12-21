@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -116,6 +117,19 @@ def ensure_database() -> None:
         connection.execute(text(create_unique_index_sql))
 
 
+def delivery_excluded(site, page):
+    for value in (site, page):
+        raw = str(value or "").strip()
+        try:
+            host = urlsplit(raw if "://" in raw or raw.startswith("//") else "//" + raw).hostname
+        except ValueError:
+            continue
+        domain = (host or "").rstrip(".")
+        if domain == "capreg.ru" or domain.endswith(".capreg.ru"):
+            return True
+    return False
+
+
 def save_lead(payload: dict[str, Any], headers: dict[str, Any], request_format: str) -> tuple[int, bool]:
     lead_uid = str(payload.get("uuid") or payload.get("vid") or "").strip()
     site = str(payload.get("site") or "")
@@ -128,7 +142,7 @@ def save_lead(payload: dict[str, Any], headers: dict[str, Any], request_format: 
             request_format=request_format,
             payload=payload,
             headers=headers,
-            email_status="pending",
+            email_status="excluded" if delivery_excluded(site, payload.get("page")) else "pending",
             email_attempts=0,
             email_last_error=None,
             email_sent_at=None,
