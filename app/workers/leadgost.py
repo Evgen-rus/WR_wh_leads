@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.config import CITY_LEADS, EMAIL_TIMEZONE_LABEL
 from app.database import EXCLUSION_REASON, UNASSIGNED_REASON, delivery_excluded, engine, leadgost, provider_leads
-from app.services.mailer import _extract_first_phone, _get_utm_value
+from app.services.mailer import _build_message_body, _extract_first_phone, _get_utm_value
 
 ROUTES = Path(__file__).resolve().parents[2] / "domains.yaml"
 CHANNELS = {"moscow", "dubai", "thailand", "homeliga"}
@@ -24,22 +24,26 @@ LOG = logging.getLogger("leadgost")
 def read_routes():
     content = ROUTES.read_text(encoding="utf-8-sig")
     config = yaml.safe_load(content)
-    if not isinstance(config, dict) or set(config) != CHANNELS | {"unassigned"}:
-        raise ValueError("Invalid domains.yaml sections")
-    if len(yaml.compose(content, Loader=yaml.SafeLoader).value) != len(config):
-        raise ValueError("Repeated domains.yaml section")
-    routes = {}
-    for channel, names in config.items():
-        if names is None:
-            continue
-        if not isinstance(names, list):
-            raise ValueError("Expected a list of domains")
-        for name in names:
-            domain = str(name).strip().lower().rstrip(".")
-            if domain in routes or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", domain):
-                raise ValueError("Invalid or repeated domain")
-            routes[domain] = None if channel == "unassigned" else channel
-    return routes
+    if not isinstance(config, list) or not config:
+        raise ValueError("Expected a list of routing blocks")
+    routes = []
+    for block in config:
+        if not isinstance(block, dict) or set(block) not in (
+            {"priority", "channel", "contains"}, {"priority", "channel", "equals"}
+        ):
+            raise ValueError("Invalid routing block")
+        priority, channel = block["priority"], block["channel"]
+        if type(priority) is not int or priority < 1 or channel not in CHANNELS:
+            raise ValueError("Invalid priority or channel")
+        exact = "equals" in block
+        patterns = block["equals" if exact else "contains"]
+        if not isinstance(patterns, list) or not patterns:
+            raise ValueError("Expected routing patterns")
+        for pattern in patterns:
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError("Invalid routing pattern")
+            routes.append((priority, channel, exact, pattern.strip()))
+    return sorted(routes, reverse=True)
 
 
 def channel_for(row, routes):
@@ -47,17 +51,28 @@ def channel_for(row, routes):
         page = urlsplit(str(row.payload.get("page") or "")).hostname
         site = str(row.site or "").strip()
         host = urlsplit(site if "://" in site else "//" + site).hostname
+        body = _build_message_body(row.payload, row.received_at)
     except ValueError:
         return None
-    if site and (not host or not page or host.rstrip(".") != page.rstrip(".")):
+    if not page or (site and (not host or host.rstrip(".") != page.rstrip("."))):
         return None
-    return routes.get((page or "").rstrip("."))
+    winner = None
+    best = None
+    for priority, channel, exact, pattern in routes:
+        if best is not None and priority < best:
+            break
+        matches = body == pattern if exact else pattern in body
+        if matches:
+            if winner and winner != channel:
+                return None
+            best, winner = priority, channel
+    return winner
 
 
 def enqueue(start, routes):
     leads = provider_leads.c
     query = (
-        select(leads.id, leads.site, leads.payload)
+        select(leads.id, leads.site, leads.payload, leads.received_at)
         .outerjoin(leadgost, leadgost.c.lead_id == leads.id)
         .where(leads.received_at >= start, leadgost.c.lead_id.is_(None))
         .order_by(leads.id).limit(100)

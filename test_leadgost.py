@@ -23,7 +23,24 @@ class DeliveryTests(unittest.TestCase):
                     received_at=self.now - timedelta(hours=3 if i == 1 else 0),
                     payload={"page": "https://" + domain + "/?utm_source=test", "phones": ["+12025550101"]},
                 ))
-        worker.enqueue(self.now - timedelta(hours=1), {"new.test": "dubai", "old.test": "moscow"})
+        worker.enqueue(self.now - timedelta(hours=1), [(2, "dubai", False, "new.test"),
+                                                       (1, "moscow", False, "old.test")])
+
+    def test_excel_routes(self):
+        from types import SimpleNamespace
+        routes = worker.read_routes()
+        for site, expected in [
+            ("homeliga.ae", "dubai"), ("estate-dubai.ae", "dubai"),
+            ("a-riviera.estate-dubai.ae", "homeliga"), ("altus.estate-dubai.ae", "dubai"),
+            ("damacbay-2.ru", "dubai"), ("island-dubai.ru", "homeliga"),
+            ("phuket.realestate-tai.ru", "thailand"), ("unknown.test", None),
+        ]:
+            row = SimpleNamespace(site=site, received_at=self.now, payload={"page": f"https://{site}/"})
+            self.assertEqual(worker.channel_for(row, routes), expected, site)
+        row.payload["page"] += "?utm_term=4otdelmsk"
+        self.assertEqual(worker.channel_for(row, routes), "moscow")
+        self.assertIsNone(worker.channel_for(row, [(5, "dubai", False, "4otdelmsk"),
+                                                  (5, "moscow", False, "4otdelmsk")]))
 
     def test_email_first_and_retries(self):
         self.assertFalse(worker.deliver_one("key"))
